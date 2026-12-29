@@ -10,9 +10,11 @@ import (
 	"net/http"
 	"os"
 	"os/exec"
+	"os/signal"
 	"path/filepath"
 	"regexp"
 	"runtime"
+	"syscall"
 )
 
 const dockerUrl = "https://download.docker.com/linux/static/stable/"
@@ -54,14 +56,74 @@ func main() {
 	installNftShim(shimPath)
 
 	log.Println("Starting dockerd")
+	sigCh := make(chan os.Signal, 2)
+	signal.Notify(sigCh, syscall.SIGTERM, syscall.SIGINT)
+
 	cmd := exec.Command("./docker/dockerd", "--data-root=/perm/var/lib/docker", "--ip6tables=false", "--firewall-backend=nftables")
 	cmd.Env = []string{"PATH=" + filepath.Join(cwd, "docker")}
 	cmd.Stdout = os.Stdout
 	cmd.Stderr = os.Stderr
-	if err := cmd.Start(); err != nil {
-		log.Fatalf("Failed to start dockerd: %v", err)
+
+	gotSig, err := runSupervised(cmd, sigCh)
+	signal.Stop(sigCh)
+	if gotSig != nil {
+		log.Printf("dockerd stopped after %v (err=%v)", gotSig, err)
+		if s, ok := gotSig.(syscall.Signal); ok {
+			signal.Reset(s)
+			_ = syscall.Kill(os.Getpid(), s)
+		}
+		os.Exit(1)
 	}
-	log.Println("dockerd started")
+	if err != nil {
+		log.Fatalf("dockerd exited: %v", err)
+	}
+	log.Fatal("dockerd exited unexpectedly with status 0")
+}
+
+func runSupervised(cmd *exec.Cmd, sigCh <-chan os.Signal) (os.Signal, error) {
+	// Keep the creating OS thread alive until cmd.Wait() returns so Pdeathsig
+	// only fires if this wrapper process itself dies unexpectedly (go.dev/issue/27505).
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+
+	select {
+	case sig := <-sigCh:
+		return sig, nil
+	default:
+	}
+
+	if cmd.SysProcAttr == nil {
+		cmd.SysProcAttr = &syscall.SysProcAttr{}
+	}
+	// Put dockerd in its own process group so gokrazy's kill(-pid, SIGTERM) hits
+	// only this wrapper instead of racing containerd/docker-proxy/nft children.
+	cmd.SysProcAttr.Setpgid = true
+	cmd.SysProcAttr.Pdeathsig = syscall.SIGKILL
+
+	if err := cmd.Start(); err != nil {
+		return nil, err
+	}
+
+	waitCh := make(chan error, 1)
+	go func() {
+		waitCh <- cmd.Wait()
+	}()
+
+	var gotSig os.Signal
+	for {
+		select {
+		case err := <-waitCh:
+			return gotSig, err
+		case sig := <-sigCh:
+			if gotSig == nil {
+				gotSig = sig
+			}
+			log.Printf("Received %v, forwarding to dockerd (pid %d)", sig, cmd.Process.Pid)
+			if err := cmd.Process.Signal(sig); err != nil {
+				log.Printf("Failed to forward %v to dockerd (pid %d): %v", sig, cmd.Process.Pid, err)
+			}
+		}
+	}
 }
 
 func installNftShim(shimPath string) {
